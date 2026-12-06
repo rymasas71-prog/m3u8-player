@@ -1,0 +1,808 @@
+name: Build APK
+
+# Self-contained: this one file creates the whole Android project and builds the APK.
+# Put it at .github/workflows/build-apk.yml in any GitHub repo.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p app app/src/main app/src/main/java/com/example/m3u8player app/src/main/res/drawable app/src/main/res/layout app/src/main/res/values
+          cat > .gitignore <<'__END_OF_FILE__'
+          .gradle/
+          build/
+          local.properties
+          .idea/
+          *.iml
+          __END_OF_FILE__
+          cat > app/build.gradle.kts <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.m3u8player"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.m3u8player"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.media3:media3-exoplayer:1.4.1")
+              implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
+              implementation("androidx.media3:media3-ui:1.4.1")
+          }
+          __END_OF_FILE__
+          cat > app/src/main/AndroidManifest.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme"
+                  android:usesCleartextTraffic="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+
+                      <!-- Open playlists by MIME type (file managers, browsers, other apps) -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:mimeType="application/vnd.apple.mpegurl" />
+                          <data android:mimeType="application/x-mpegurl" />
+                          <data android:mimeType="audio/x-mpegurl" />
+                          <data android:mimeType="audio/mpegurl" />
+                      </intent-filter>
+
+                      <!-- Open local files ending in .m3u8 / .m3u -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="file" />
+                          <data android:scheme="content" />
+                          <data android:host="*" />
+                          <data android:mimeType="*/*" />
+                          <data android:pathPattern=".*\\.m3u8" />
+                          <data android:pathPattern=".*\\.m3u" />
+                      </intent-filter>
+
+                      <!-- Open web links ending in .m3u8 / .m3u -->
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="http" />
+                          <data android:scheme="https" />
+                          <data android:host="*" />
+                          <data android:pathPattern=".*\\.m3u8" />
+                          <data android:pathPattern=".*\\.m3u" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          __END_OF_FILE__
+          cat > app/src/main/java/com/example/m3u8player/M3uParser.kt <<'__END_OF_FILE__'
+          package com.example.m3u8player
+
+          data class Channel(
+              val name: String,
+              val url: String,
+              val group: String? = null
+          ) {
+              // ArrayAdapter shows toString() in the list
+              override fun toString(): String = name
+          }
+
+          sealed class ParseResult {
+              // A normal channel list (IPTV style): #EXTINF lines followed by stream URLs
+              data class Channels(val items: List<Channel>) : ParseResult()
+
+              // The file itself is an HLS playlist (segments / variants), so it should be played directly
+              object DirectStream : ParseResult()
+          }
+
+          object M3uParser {
+
+              private val groupRegex = Regex("group-title=\"([^\"]*)\"")
+
+              fun parse(raw: String): ParseResult {
+                  val text = raw.removePrefix("\uFEFF")
+                  val lines = text.lineSequence()
+                      .map { it.trim() }
+                      .filter { it.isNotEmpty() }
+                      .toList()
+
+                  val isHlsPlaylist = lines.any {
+                      it.startsWith("#EXT-X-TARGETDURATION") ||
+                          it.startsWith("#EXT-X-STREAM-INF") ||
+                          it.startsWith("#EXT-X-MEDIA-SEQUENCE")
+                  }
+                  if (isHlsPlaylist) return ParseResult.DirectStream
+
+                  val result = ArrayList<Channel>()
+                  var pendingName: String? = null
+                  var pendingGroup: String? = null
+
+                  for (line in lines) {
+                      if (line.startsWith("#EXTINF", ignoreCase = true)) {
+                          pendingName = line.substringAfterLast(",", "").trim().ifEmpty { null }
+                          pendingGroup = groupRegex.find(line)?.groupValues?.get(1)?.ifEmpty { null }
+                      } else if (line.startsWith("#")) {
+                          // other tags (#EXTM3U, #EXTVLCOPT, #EXTGRP ...) are ignored
+                          continue
+                      } else if (line.contains("://")) {
+                          val fallbackName = line.substringBefore('?').substringAfterLast('/').ifEmpty { line }
+                          result.add(Channel(pendingName ?: fallbackName, line, pendingGroup))
+                          pendingName = null
+                          pendingGroup = null
+                      }
+                  }
+                  return ParseResult.Channels(result)
+              }
+          }
+          __END_OF_FILE__
+          cat > app/src/main/java/com/example/m3u8player/MainActivity.kt <<'__END_OF_FILE__'
+          package com.example.m3u8player
+
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ActivityInfo
+          import android.content.res.Configuration
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.Editable
+          import android.text.InputType
+          import android.text.TextWatcher
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.ArrayAdapter
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.MimeTypes
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.common.util.UnstableApi
+          import androidx.media3.datasource.DefaultDataSource
+          import androidx.media3.datasource.DefaultHttpDataSource
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+          import androidx.media3.ui.PlayerView
+          import java.io.ByteArrayOutputStream
+          import java.io.IOException
+          import java.io.InputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          @OptIn(UnstableApi::class)
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var topBar: View
+              private lateinit var playerView: PlayerView
+              private lateinit var nowPlaying: TextView
+              private lateinit var searchBox: EditText
+              private lateinit var emptyView: TextView
+              private lateinit var listView: ListView
+              private lateinit var adapter: ArrayAdapter<Channel>
+
+              private var player: ExoPlayer? = null
+              private var allChannels: List<Channel> = emptyList()
+              private var isFullscreen = false
+              private var currentUrl: String? = null
+              private var triedHls = false
+              private val handler = Handler(Looper.getMainLooper())
+
+              private val filePicker =
+                  registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+                      if (uri != null) openLocal(uri)
+                  }
+
+              private val backCallback = object : OnBackPressedCallback(false) {
+                  override fun handleOnBackPressed() {
+                      toggleFullscreen()
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  topBar = findViewById(R.id.topBar)
+                  playerView = findViewById(R.id.playerView)
+                  nowPlaying = findViewById(R.id.nowPlaying)
+                  searchBox = findViewById(R.id.searchBox)
+                  emptyView = findViewById(R.id.emptyView)
+                  listView = findViewById(R.id.channelList)
+
+                  adapter = ArrayAdapter<Channel>(this, R.layout.item_channel, ArrayList<Channel>())
+                  listView.adapter = adapter
+                  listView.setOnItemClickListener { _, _, position, _ ->
+                      adapter.getItem(position)?.let { play(it.url, it.name) }
+                  }
+
+                  findViewById<View>(R.id.btnOpenFile).setOnClickListener {
+                      filePicker.launch(arrayOf("*/*"))
+                  }
+                  findViewById<View>(R.id.btnOpenUrl).setOnClickListener { askForUrl() }
+
+                  searchBox.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          applyFilter()
+                      }
+                  })
+
+                  setPlayerHeight(normalPlayerHeight())
+                  playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
+                  playerView.setFullscreenButtonClickListener { toggleFullscreen() }
+
+                  onBackPressedDispatcher.addCallback(this, backCallback)
+                  addOnNewIntentListener { newIntent -> handleIntent(newIntent) }
+
+                  refreshChrome()
+                  if (savedInstanceState == null) handleIntent(intent)
+              }
+
+              override fun onConfigurationChanged(newConfig: Configuration) {
+                  super.onConfigurationChanged(newConfig)
+                  applyFullscreen(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  player?.pause()
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  player?.release()
+                  player = null
+                  super.onDestroy()
+              }
+
+              // ---------------------------------------------------------------- opening playlists
+
+              private fun handleIntent(intent: Intent?) {
+                  val i = intent ?: return
+                  if (i.action != Intent.ACTION_VIEW) return
+                  val uri = i.data ?: return
+                  val scheme = uri.scheme?.lowercase()
+                  if (scheme == "http" || scheme == "https") openRemote(uri.toString()) else openLocal(uri)
+              }
+
+              private fun openLocal(uri: Uri) {
+                  background {
+                      try {
+                          val text = contentResolver.openInputStream(uri)?.use { readLimited(it, MAX_BYTES) }
+                              ?: throw IOException("cannot open")
+                          runOnUiThread { onPlaylistText(text, uri.toString(), false) }
+                      } catch (e: Exception) {
+                          runOnUiThread { toast(R.string.read_error) }
+                      }
+                  }
+              }
+
+              private fun openRemote(url: String) {
+                  toast(R.string.loading)
+                  background {
+                      try {
+                          val conn = openConnection(url)
+                          if (conn.responseCode >= 400) throw IOException("HTTP " + conn.responseCode)
+                          val text = conn.inputStream.use { readLimited(it, MAX_BYTES) }
+                          conn.disconnect()
+                          runOnUiThread { onPlaylistText(text, url, true) }
+                      } catch (e: Exception) {
+                          // could not read it as a text playlist: let the player try the link directly
+                          runOnUiThread { play(url, url) }
+                      }
+                  }
+              }
+
+              private fun onPlaylistText(text: String, source: String, remote: Boolean) {
+                  when (val result = M3uParser.parse(text)) {
+                      is ParseResult.DirectStream -> {
+                          setChannels(emptyList())
+                          play(source, getString(R.string.direct_stream), true)
+                      }
+                      is ParseResult.Channels -> {
+                          if (result.items.isNotEmpty()) {
+                              setChannels(result.items)
+                              toast(getString(R.string.channels_loaded, result.items.size))
+                          } else if (remote) {
+                              setChannels(emptyList())
+                              play(source, source)
+                          } else {
+                              toast(R.string.no_channels)
+                          }
+                      }
+                  }
+              }
+
+              private fun askForUrl() {
+                  val input = EditText(this)
+                  input.hint = "https://example.com/list.m3u8"
+                  input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                  input.setSingleLine()
+                  runCatching {
+                      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      val clip = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+                      if (clip != null && clip.startsWith("http")) input.setText(clip)
+                  }
+
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val box = FrameLayout(this)
+                  box.setPadding(pad, pad / 2, pad, 0)
+                  box.addView(input)
+
+                  AlertDialog.Builder(this)
+                      .setTitle(R.string.url_dialog_title)
+                      .setView(box)
+                      .setPositiveButton(R.string.open) { _, _ ->
+                          val url = input.text.toString().trim()
+                          if (url.startsWith("http://", true) || url.startsWith("https://", true)) {
+                              openRemote(url)
+                          } else {
+                              toast(R.string.bad_url)
+                          }
+                      }
+                      .setNegativeButton(R.string.cancel, null)
+                      .show()
+              }
+
+              // ---------------------------------------------------------------- channel list
+
+              private fun setChannels(items: List<Channel>) {
+                  allChannels = items
+                  searchBox.setText("")
+                  applyFilter()
+                  refreshChrome()
+              }
+
+              private fun applyFilter() {
+                  val q = searchBox.text.toString().trim().lowercase()
+                  val shown = if (q.isEmpty()) {
+                      allChannels
+                  } else {
+                      allChannels.filter {
+                          it.name.lowercase().contains(q) || (it.group?.lowercase()?.contains(q) == true)
+                      }
+                  }
+                  adapter.clear()
+                  adapter.addAll(shown)
+                  adapter.notifyDataSetChanged()
+              }
+
+              // ---------------------------------------------------------------- playback
+
+              private fun ensurePlayer(): ExoPlayer {
+                  player?.let { return it }
+                  val http = DefaultHttpDataSource.Factory()
+                      .setAllowCrossProtocolRedirects(true)
+                      .setUserAgent(USER_AGENT)
+                      .setConnectTimeoutMs(15000)
+                      .setReadTimeoutMs(15000)
+                  val dataSourceFactory = DefaultDataSource.Factory(this, http)
+                  val p = ExoPlayer.Builder(this)
+                      .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+                      .build()
+                  p.addListener(object : Player.Listener {
+                      override fun onPlayerError(error: PlaybackException) {
+                          handlePlayerError(error)
+                      }
+                  })
+                  playerView.player = p
+                  player = p
+                  return p
+              }
+
+              private fun play(url: String, title: String, forceHls: Boolean = false) {
+                  val hls = forceHls || looksLikeHls(url)
+                  currentUrl = url
+                  triedHls = hls
+                  nowPlaying.text = title
+                  playerView.visibility = View.VISIBLE
+                  startPlayback(url, hls)
+                  applyFullscreen(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+              }
+
+              private fun startPlayback(url: String, hls: Boolean) {
+                  val builder = MediaItem.Builder().setUri(url)
+                  if (hls) builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                  val p = ensurePlayer()
+                  p.setMediaItem(builder.build())
+                  p.prepare()
+                  p.playWhenReady = true
+              }
+
+              private fun handlePlayerError(error: PlaybackException) {
+                  val url = currentUrl
+                  if (url != null && !triedHls) {
+                      // links without a .m3u8 extension are often HLS anyway: retry once as HLS
+                      triedHls = true
+                      startPlayback(url, true)
+                      return
+                  }
+                  toast(getString(R.string.play_error) + " (" + error.errorCodeName + ")")
+              }
+
+              private fun looksLikeHls(url: String): Boolean {
+                  return url.substringBefore('#').substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+              }
+
+              // ---------------------------------------------------------------- fullscreen / layout
+
+              private fun toggleFullscreen() {
+                  if (isFullscreen) {
+                      requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                      handler.postDelayed({
+                          requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                      }, 1500)
+                  } else {
+                      requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  }
+              }
+
+              private fun applyFullscreen(wantFullscreen: Boolean) {
+                  isFullscreen = wantFullscreen && playerView.visibility == View.VISIBLE
+                  backCallback.isEnabled = isFullscreen
+                  setPlayerHeight(if (isFullscreen) ViewGroup.LayoutParams.MATCH_PARENT else normalPlayerHeight())
+
+                  val controller = WindowInsetsControllerCompat(window, window.decorView)
+                  if (isFullscreen) {
+                      controller.systemBarsBehavior =
+                          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      controller.hide(WindowInsetsCompat.Type.systemBars())
+                  } else {
+                      controller.show(WindowInsetsCompat.Type.systemBars())
+                  }
+                  refreshChrome()
+              }
+
+              private fun refreshChrome() {
+                  val hasPlayer = playerView.visibility == View.VISIBLE
+                  val hasChannels = allChannels.isNotEmpty()
+                  val fs = isFullscreen
+                  topBar.visibility = if (fs) View.GONE else View.VISIBLE
+                  nowPlaying.visibility = if (hasPlayer && !fs) View.VISIBLE else View.GONE
+                  searchBox.visibility = if (hasChannels && !fs) View.VISIBLE else View.GONE
+                  listView.visibility = if (hasChannels && !fs) View.VISIBLE else View.GONE
+                  emptyView.visibility = if (!hasChannels && !hasPlayer && !fs) View.VISIBLE else View.GONE
+              }
+
+              private fun setPlayerHeight(height: Int) {
+                  val lp = playerView.layoutParams
+                  lp.height = height
+                  playerView.layoutParams = lp
+              }
+
+              private fun normalPlayerHeight(): Int {
+                  val dm = resources.displayMetrics
+                  return minOf(dm.widthPixels, dm.heightPixels) * 9 / 16
+              }
+
+              // ---------------------------------------------------------------- helpers
+
+              private fun toast(resId: Int) {
+                  Toast.makeText(this, resId, Toast.LENGTH_SHORT).show()
+              }
+
+              private fun toast(message: String) {
+                  Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+              }
+
+              private fun background(block: () -> Unit) {
+                  Thread { block() }.start()
+              }
+
+              private fun readLimited(input: InputStream, limit: Int): String {
+                  val out = ByteArrayOutputStream()
+                  val buf = ByteArray(8192)
+                  var total = 0
+                  while (total < limit) {
+                      val n = input.read(buf, 0, minOf(buf.size, limit - total))
+                      if (n < 0) break
+                      out.write(buf, 0, n)
+                      total += n
+                  }
+                  return String(out.toByteArray(), Charsets.UTF_8)
+              }
+
+              private fun openConnection(startUrl: String): HttpURLConnection {
+                  var current = startUrl
+                  for (hop in 0 until 6) {
+                      val conn = URL(current).openConnection() as HttpURLConnection
+                      conn.connectTimeout = 15000
+                      conn.readTimeout = 15000
+                      conn.instanceFollowRedirects = false
+                      conn.setRequestProperty("User-Agent", USER_AGENT)
+                      val code = conn.responseCode
+                      val location = conn.getHeaderField("Location")
+                      if (code in 300..399 && location != null) {
+                          conn.disconnect()
+                          current = URL(URL(current), location).toString()
+                      } else {
+                          return conn
+                      }
+                  }
+                  throw IOException("Too many redirects")
+              }
+
+              companion object {
+                  private const val MAX_BYTES = 30 * 1024 * 1024
+                  private const val USER_AGENT =
+                      "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+              }
+          }
+          __END_OF_FILE__
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#1E88E5"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M40,30L82,54L40,78Z" />
+          </vector>
+          __END_OF_FILE__
+          cat > app/src/main/res/layout/activity_main.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#121212"
+              android:orientation="vertical">
+
+              <LinearLayout
+                  android:id="@+id/topBar"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:padding="8dp">
+
+                  <Button
+                      android:id="@+id/btnOpenFile"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_marginEnd="4dp"
+                      android:layout_weight="1"
+                      android:text="@string/open_file" />
+
+                  <Button
+                      android:id="@+id/btnOpenUrl"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="4dp"
+                      android:layout_weight="1"
+                      android:text="@string/open_url" />
+              </LinearLayout>
+
+              <androidx.media3.ui.PlayerView
+                  android:id="@+id/playerView"
+                  android:layout_width="match_parent"
+                  android:layout_height="220dp"
+                  android:background="#000000"
+                  android:visibility="gone" />
+
+              <TextView
+                  android:id="@+id/nowPlaying"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:ellipsize="end"
+                  android:maxLines="1"
+                  android:padding="10dp"
+                  android:textColor="#BBBBBB"
+                  android:textSize="14sp"
+                  android:visibility="gone" />
+
+              <EditText
+                  android:id="@+id/searchBox"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginStart="8dp"
+                  android:layout_marginEnd="8dp"
+                  android:hint="@string/search_hint"
+                  android:inputType="text"
+                  android:maxLines="1"
+                  android:textColor="#FFFFFF"
+                  android:textColorHint="#888888"
+                  android:visibility="gone" />
+
+              <TextView
+                  android:id="@+id/emptyView"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:gravity="center"
+                  android:padding="24dp"
+                  android:text="@string/empty_hint"
+                  android:textColor="#AAAAAA"
+                  android:textSize="16sp" />
+
+              <ListView
+                  android:id="@+id/channelList"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
+                  android:divider="#2A2A2A"
+                  android:dividerHeight="1dp"
+                  android:visibility="gone" />
+          </LinearLayout>
+          __END_OF_FILE__
+          cat > app/src/main/res/layout/item_channel.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <TextView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:gravity="center_vertical"
+              android:minHeight="52dp"
+              android:paddingStart="16dp"
+              android:paddingTop="10dp"
+              android:paddingEnd="16dp"
+              android:paddingBottom="10dp"
+              android:textColor="#FFFFFF"
+              android:textSize="16sp" />
+          __END_OF_FILE__
+          cat > app/src/main/res/values/strings.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">مشغل M3U8</string>
+              <string name="open_file">فتح ملف</string>
+              <string name="open_url">فتح رابط</string>
+              <string name="open">فتح</string>
+              <string name="cancel">إلغاء</string>
+              <string name="search_hint">ابحث عن قناة…</string>
+              <string name="empty_hint">اضغط «فتح ملف» واختر ملف M3U أو M3U8\nأو اضغط «فتح رابط» والصق رابط القائمة أو البث</string>
+              <string name="url_dialog_title">رابط القائمة أو البث</string>
+              <string name="bad_url">الرابط لازم يبدأ بـ http أو https</string>
+              <string name="loading">جاري التحميل…</string>
+              <string name="channels_loaded">تم تحميل %d قناة</string>
+              <string name="no_channels">ما لقيت قنوات داخل الملف</string>
+              <string name="read_error">ما كدرت أقرأ الملف</string>
+              <string name="play_error">تعذّر تشغيل البث</string>
+              <string name="direct_stream">بث مباشر</string>
+          </resources>
+          __END_OF_FILE__
+          cat > app/src/main/res/values/themes.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+                  <item name="colorAccent">#42A5F5</item>
+                  <item name="android:windowBackground">#121212</item>
+                  <item name="android:statusBarColor">#121212</item>
+                  <item name="android:navigationBarColor">#121212</item>
+              </style>
+          </resources>
+          __END_OF_FILE__
+          cat > build.gradle.kts <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          __END_OF_FILE__
+          cat > gradle.properties <<'__END_OF_FILE__'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          __END_OF_FILE__
+          cat > settings.gradle.kts <<'__END_OF_FILE__'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "M3U8Player"
+          include(":app")
+          __END_OF_FILE__
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Accept Android licenses
+        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk M3U8Player.apk
+
+      - name: Upload APK as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: M3U8Player-apk
+          path: M3U8Player.apk
+
+      - name: Publish APK as a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: M3U8 Player build ${{ github.run_number }}
+          files: M3U8Player.apk
